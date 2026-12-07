@@ -37,8 +37,7 @@ const DEFAULT_CONFIG: PortfolioConfig = {
   brandName: 'Vitrine Studio',
   topKicker: 'Apresentação',
   topTitle: 'Meus Projetos',
-  topDescription:
-    'Confira a apresentação completa no vídeo abaixo e clique nos projetos em movimento nas laterais.',
+  topDescription: 'Raimundo Netto',
   videoUrl: '',
   videoPoster: '/src/assets/images/video_studio_poster_1796678147617.jpg',
   videoTitle: 'Apresentação dos Projetos',
