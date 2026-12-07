@@ -1,3 +1,4 @@
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   ArrowDown,
   ArrowUp,
@@ -7,16 +8,23 @@ import {
   Film,
   LayoutGrid,
   Lock,
+  LogIn,
   LogOut,
   MessageCircle,
   Plus,
   Save,
   Trash2,
-  Upload,
   X,
 } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
-import type { AdminAuthStatus, PortfolioConfig, ProjectItem, ProjectSide } from '../types';
+import {
+  ADMIN_EMAIL,
+  auth,
+  fetchAllProjectsForAdmin,
+  googleProvider,
+  savePortfolioToFirestore,
+} from '../firebase';
+import type { PortfolioConfig, ProjectItem, ProjectSide } from '../types';
 
 export type AdminTab = 'video' | 'projects' | 'whatsapp';
 
@@ -24,8 +32,6 @@ interface AdminModalProps {
   isOpen: boolean;
   initialTab: AdminTab;
   config: PortfolioConfig;
-  authToken: string | null;
-  onAuthTokenChange: (token: string | null) => void;
   onConfigSaved: (nextConfig: PortfolioConfig) => void;
   onClose: () => void;
 }
@@ -34,25 +40,22 @@ export const AdminModal: React.FC<AdminModalProps> = ({
   isOpen,
   initialTab,
   config,
-  authToken,
-  onAuthTokenChange,
   onConfigSaved,
   onClose,
 }) => {
-  const [authStatus, setAuthStatus] = useState<AdminAuthStatus | null>(null);
-  const [passwordInput, setPasswordInput] = useState('');
-  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+  const [user, setUser] = useState<User | null>(auth.currentUser);
+  const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
 
   const [activeTab, setActiveTab] = useState<AdminTab>(initialTab);
   const [draft, setDraft] = useState<PortfolioConfig>(config);
+  const [existingProjects, setExistingProjects] = useState<ProjectItem[]>(config.projects);
+  const [loadingAdminData, setLoadingAdminData] = useState(false);
+
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState('');
   const [saveError, setSaveError] = useState('');
-
-  const [uploadingVideo, setUploadingVideo] = useState(false);
-  const [uploadStatus, setUploadStatus] = useState('');
 
   // New project form
   const [newTitle, setNewTitle] = useState('');
@@ -68,24 +71,48 @@ export const AdminModal: React.FC<AdminModalProps> = ({
   }, [initialTab]);
 
   useEffect(() => {
-    setDraft(config);
-  }, [config, isOpen]);
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      setAuthReady(true);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  const isAdminUser =
+    Boolean(user) &&
+    Boolean(user?.emailVerified) &&
+    user?.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase();
 
   useEffect(() => {
     if (!isOpen) return;
+    setDraft(config);
+    setExistingProjects(config.projects);
+    setSaveMessage('');
+    setSaveError('');
+
+    if (!isAdminUser) return;
+
     let active = true;
-    fetch('/api/admin/status')
-      .then((res) => res.json())
-      .then((data: AdminAuthStatus) => {
-        if (active) setAuthStatus(data);
+    setLoadingAdminData(true);
+    fetchAllProjectsForAdmin()
+      .then((allProjects) => {
+        if (!active) return;
+        setExistingProjects(allProjects);
+        setDraft((prev) => ({ ...prev, projects: allProjects }));
       })
       .catch(() => {
-        if (active) setAuthStatus({ configured: true, envManaged: false });
+        if (active) {
+          setSaveError('Não foi possível carregar a lista completa de projetos.');
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingAdminData(false);
       });
+
     return () => {
       active = false;
     };
-  }, [isOpen]);
+  }, [config, isOpen, isAdminUser]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -98,136 +125,55 @@ export const AdminModal: React.FC<AdminModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleSetupPassword = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleGoogleSignIn = async () => {
     setAuthError('');
-    if (passwordInput.trim().length < 4) {
-      setAuthError('A senha precisa ter pelo menos 4 caracteres.');
-      return;
-    }
-    if (passwordInput !== confirmPasswordInput) {
-      setAuthError('As senhas digitadas não coincidem.');
-      return;
-    }
     setAuthLoading(true);
     try {
-      const res = await fetch('/api/admin/setup', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: passwordInput }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setAuthError(data.error || 'Não foi possível criar a senha.');
-        return;
+      await signInWithPopup(auth, googleProvider);
+    } catch (error) {
+      const code =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/popup-closed-by-user') {
+        setAuthError('Login cancelado. Clique novamente para entrar com sua conta Google.');
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError('O navegador bloqueou a janela de login. Permita pop-ups para este site.');
+      } else {
+        setAuthError('Não foi possível entrar com o Google. Verifique se o provedor Google está ativo no Firebase Authentication.');
       }
-      onAuthTokenChange(data.token);
-      setAuthStatus({ configured: true, envManaged: false });
-      setPasswordInput('');
-      setConfirmPasswordInput('');
-    } catch {
-      setAuthError('Erro de conexão ao criar senha.');
     } finally {
       setAuthLoading(false);
     }
   };
 
-  const handleLogin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSignOut = async () => {
     setAuthError('');
-    setAuthLoading(true);
     try {
-      const res = await fetch('/api/admin/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: passwordInput }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setAuthError(data.error || 'Senha incorreta.');
-        return;
-      }
-      onAuthTokenChange(data.token);
-      setPasswordInput('');
+      await signOut(auth);
     } catch {
-      setAuthError('Erro de conexão ao entrar.');
-    } finally {
-      setAuthLoading(false);
+      setAuthError('Erro ao sair da conta.');
     }
   };
 
   const handleSaveConfig = async (configToSave: PortfolioConfig = draft) => {
-    if (!authToken) return;
+    if (!isAdminUser) return;
     setSaving(true);
     setSaveMessage('');
     setSaveError('');
     try {
-      const res = await fetch('/api/admin/config', {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: JSON.stringify(configToSave),
-      });
-      const data = await res.json();
-      if (res.status === 401) {
-        onAuthTokenChange(null);
-        setAuthError('Sessão expirada. Digite sua senha novamente.');
-        return;
-      }
-      if (!res.ok) {
-        setSaveError(data.error || 'Erro ao salvar configurações.');
-        return;
-      }
-      onConfigSaved(data);
-      setDraft(data);
-      setSaveMessage('Configurações salvas e publicadas!');
+      const saved = await savePortfolioToFirestore(configToSave, existingProjects);
+      setExistingProjects(saved.projects);
+      setDraft(saved);
+      onConfigSaved(saved);
+      setSaveMessage('Configurações salvas e publicadas no Firebase!');
       window.setTimeout(() => setSaveMessage(''), 3000);
     } catch {
-      setSaveError('Falha de rede ao salvar.');
+      setSaveError(
+        'Erro ao salvar no Firebase. Confira se os links começam com http:// ou https:// e se sua conta tem permissão.'
+      );
     } finally {
       setSaving(false);
-    }
-  };
-
-  const handleVideoFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !authToken) return;
-    setUploadingVideo(true);
-    setUploadStatus('Enviando vídeo...');
-    setSaveError('');
-    try {
-      const res = await fetch('/api/admin/upload-video', {
-        method: 'POST',
-        headers: {
-          'Content-Type': file.type || 'video/mp4',
-          Authorization: `Bearer ${authToken}`,
-        },
-        body: file,
-      });
-      const data = await res.json();
-      if (res.status === 401) {
-        onAuthTokenChange(null);
-        setAuthError('Sessão expirada. Entre novamente.');
-        return;
-      }
-      if (!res.ok) {
-        setUploadStatus('');
-        setSaveError(data.error || 'Falha no envio do vídeo.');
-        return;
-      }
-      const nextDraft = { ...draft, videoUrl: data.url };
-      setDraft(nextDraft);
-      setUploadStatus('Vídeo enviado! Salvando na vitrine...');
-      await handleSaveConfig(nextDraft);
-      setUploadStatus('Vídeo publicado na tela central!');
-    } catch {
-      setUploadStatus('');
-      setSaveError('Erro ao enviar arquivo de vídeo.');
-    } finally {
-      setUploadingVideo(false);
-      e.target.value = '';
     }
   };
 
@@ -315,14 +261,14 @@ export const AdminModal: React.FC<AdminModalProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
-            {authToken && (
+            {user && (
               <button
                 type="button"
-                onClick={() => onAuthTokenChange(null)}
+                onClick={handleSignOut}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-zinc-700 hover:text-white whitespace-nowrap shrink-0"
               >
                 <LogOut className="h-3.5 w-3.5" />
-                <span>Bloquear</span>
+                <span>Sair</span>
               </button>
             )}
             <button
@@ -337,99 +283,57 @@ export const AdminModal: React.FC<AdminModalProps> = ({
         </div>
 
         {/* Auth Gate OR Admin Workspace */}
-        {!authToken ? (
+        {!authReady ? (
+          <div className="flex flex-1 items-center justify-center p-10 text-xs text-zinc-400">
+            Verificando sessão...
+          </div>
+        ) : !user ? (
           <div className="flex flex-1 items-center justify-center overflow-y-auto p-6 sm:p-10">
-            <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-900/60 p-6">
-              {authStatus && !authStatus.configured ? (
-                <form onSubmit={handleSetupPassword} className="space-y-4">
-                  <div className="space-y-1">
-                    <h3 className="font-display text-lg font-semibold text-white">
-                      Criar Senha de Administrador
-                    </h3>
-                    <p className="text-xs leading-relaxed text-zinc-400">
-                      Primeiro acesso detectado. Defina sua senha para proteger o envio de vídeos, edição de links nas abas e textos do site.
-                    </p>
-                  </div>
+            <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-900/60 p-6 space-y-4">
+              <div className="space-y-1.5">
+                <h3 className="font-display text-lg font-semibold text-white">
+                  Acesso Restrito
+                </h3>
+                <p className="text-xs leading-relaxed text-zinc-400">
+                  Entre com a conta Google autorizada (<span className="text-zinc-200">{ADMIN_EMAIL}</span>) para editar vídeos, descrições e projetos publicados no Firebase.
+                </p>
+              </div>
 
-                  <div>
-                    <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-                      Nova senha
-                    </label>
-                    <input
-                      type="password"
-                      value={passwordInput}
-                      onChange={(e) => setPasswordInput(e.target.value)}
-                      placeholder="Mínimo de 4 caracteres"
-                      required
-                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-                      Confirmar senha
-                    </label>
-                    <input
-                      type="password"
-                      value={confirmPasswordInput}
-                      onChange={(e) => setConfirmPasswordInput(e.target.value)}
-                      placeholder="Repita a senha"
-                      required
-                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
-                    />
-                  </div>
-
-                  {authError && (
-                    <p className="text-xs font-medium text-rose-400">{authError}</p>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={authLoading}
-                    className="w-full rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-500 disabled:opacity-60"
-                  >
-                    {authLoading ? 'Salvando...' : 'Definir Senha e Acessar'}
-                  </button>
-                </form>
-              ) : (
-                <form onSubmit={handleLogin} className="space-y-4">
-                  <div className="space-y-1">
-                    <h3 className="font-display text-lg font-semibold text-white">
-                      Acesso Restrito
-                    </h3>
-                    <p className="text-xs leading-relaxed text-zinc-400">
-                      Digite sua senha administrativa para selecionar vídeos, alterar descrições e configurar os links das abas.
-                    </p>
-                  </div>
-
-                  <div>
-                    <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-                      Senha do administrador
-                    </label>
-                    <input
-                      type="password"
-                      value={passwordInput}
-                      onChange={(e) => setPasswordInput(e.target.value)}
-                      placeholder="Digite sua senha"
-                      required
-                      autoFocus
-                      className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
-                    />
-                  </div>
-
-                  {authError && (
-                    <p className="text-xs font-medium text-rose-400">{authError}</p>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={authLoading}
-                    className="w-full rounded-lg bg-zinc-100 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-white disabled:opacity-60"
-                  >
-                    {authLoading ? 'Verificando...' : 'Entrar no Painel'}
-                  </button>
-                </form>
+              {authError && (
+                <p className="text-xs font-medium text-rose-400">{authError}</p>
               )}
+
+              <button
+                type="button"
+                onClick={handleGoogleSignIn}
+                disabled={authLoading}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-zinc-100 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-white disabled:opacity-60"
+              >
+                <LogIn className="h-4 w-4" />
+                <span>{authLoading ? 'Conectando...' : 'Entrar com Google'}</span>
+              </button>
+            </div>
+          </div>
+        ) : !isAdminUser ? (
+          <div className="flex flex-1 items-center justify-center overflow-y-auto p-6 sm:p-10">
+            <div className="w-full max-w-md rounded-xl border border-zinc-800 bg-zinc-900/60 p-6 space-y-4 text-center">
+              <div className="space-y-1.5">
+                <h3 className="font-display text-lg font-semibold text-white">
+                  Conta sem permissão de administrador
+                </h3>
+                <p className="text-xs leading-relaxed text-zinc-400">
+                  Você entrou como <span className="text-zinc-200">{user.email}</span>. Para editar a vitrine, entre com a conta <span className="text-emerald-400">{ADMIN_EMAIL}</span>.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-zinc-100 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-white"
+              >
+                <LogOut className="h-4 w-4" />
+                <span>Trocar conta</span>
+              </button>
             </div>
           </div>
         ) : (
@@ -478,46 +382,33 @@ export const AdminModal: React.FC<AdminModalProps> = ({
 
             {/* Body */}
             <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-6">
+              {loadingAdminData && (
+                <p className="text-xs text-zinc-400">Sincronizando dados com o Firebase...</p>
+              )}
+
               {activeTab === 'video' && (
                 <div className="space-y-6">
-                  {/* Video Selection / Upload */}
+                  {/* Video URL Selection */}
                   <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 sm:p-5 space-y-4">
                     <div>
                       <h3 className="font-display text-sm font-semibold text-white">
                         Vídeo Central de Apresentação
                       </h3>
                       <p className="mt-0.5 text-xs text-zinc-400">
-                        Envie um vídeo direto do seu celular/computador ou cole um link do YouTube, Vimeo ou MP4.
+                        Cole o link de um vídeo do YouTube, Vimeo ou arquivo MP4 direto (hospedado na web ou Firebase Storage).
                       </p>
-                    </div>
-
-                    <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3">
-                      <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-500 whitespace-nowrap shrink-0">
-                        <Upload className="h-3.5 w-3.5" />
-                        <span>{uploadingVideo ? 'Enviando...' : 'Selecionar Vídeo do Dispositivo'}</span>
-                        <input
-                          type="file"
-                          accept="video/mp4,video/webm,video/quicktime"
-                          onChange={handleVideoFileUpload}
-                          disabled={uploadingVideo}
-                          className="hidden"
-                        />
-                      </label>
-                      {uploadStatus && (
-                        <span className="text-xs text-emerald-400">{uploadStatus}</span>
-                      )}
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <div>
                         <label className="mb-1.5 block text-xs font-medium text-zinc-300">
-                          URL do Vídeo (YouTube, Vimeo, MP4 ou enviado)
+                          URL do Vídeo (YouTube, Vimeo ou link direto MP4)
                         </label>
                         <input
                           type="text"
                           value={draft.videoUrl}
                           onChange={(e) => setDraft({ ...draft, videoUrl: e.target.value })}
-                          placeholder="https://youtube.com/watch?v=... ou /uploads/..."
+                          placeholder="https://youtube.com/watch?v=... ou https://.../video.mp4"
                           className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-white placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
                         />
                       </div>
@@ -530,7 +421,7 @@ export const AdminModal: React.FC<AdminModalProps> = ({
                           type="text"
                           value={draft.videoTitle}
                           onChange={(e) => setDraft({ ...draft, videoTitle: e.target.value })}
-                          placeholder="Apresentação Geral dos Projetos"
+                          placeholder="Apresentação dos Projetos"
                           className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-white placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
                         />
                       </div>
@@ -546,7 +437,7 @@ export const AdminModal: React.FC<AdminModalProps> = ({
                         className="h-4 w-4 rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
                       />
                       <span>
-                        Exibir cópia pequena deste vídeo rolando nas laterais (Esquerda e Direita)
+                        Exibir cópia pequena deste vídeo rolando nas laterais e na base
                       </span>
                     </label>
                   </div>
@@ -665,12 +556,12 @@ export const AdminModal: React.FC<AdminModalProps> = ({
                       </div>
 
                       <div>
-                        <label className="mb-1 block text-xs text-zinc-300">Link do Projeto (Site Vercel ou Vídeo)</label>
+                        <label className="mb-1 block text-xs text-zinc-300">Link do Projeto (Site ou Vídeo)</label>
                         <input
                           type="text"
                           value={newUrl}
                           onChange={(e) => setNewUrl(e.target.value)}
-                          placeholder="https://meu-projeto.vercel.app ou link de vídeo"
+                          placeholder="https://meu-projeto.vercel.app"
                           required
                           className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-white placeholder-zinc-500 focus:border-emerald-500 focus:outline-none"
                         />

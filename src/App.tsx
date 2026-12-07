@@ -5,6 +5,7 @@ import { BottomShowcaseRail } from './components/BottomShowcaseRail';
 import { CenterPresentation } from './components/CenterPresentation';
 import { ProjectColumn } from './components/ProjectColumn';
 import { ProjectLightboxModal } from './components/ProjectLightboxModal';
+import { fetchPublicPortfolio } from './firebase';
 import type { PortfolioConfig, ProjectItem } from './types';
 import { buildWhatsappHref } from './utils/video';
 
@@ -17,16 +18,11 @@ export default function App() {
 
   const [adminOpen, setAdminOpen] = useState(false);
   const [adminTab, setAdminTab] = useState<AdminTab>('projects');
-  const [authToken, setAuthToken] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
-    fetch('/api/portfolio')
-      .then((res) => {
-        if (!res.ok) throw new Error('Falha ao carregar portfólio.');
-        return res.json();
-      })
-      .then((data: PortfolioConfig) => {
+    fetchPublicPortfolio()
+      .then((data) => {
         if (active) {
           setConfig(data);
           setLoading(false);
@@ -151,8 +147,6 @@ export default function App() {
         isOpen={adminOpen}
         initialTab={adminTab}
         config={config}
-        authToken={authToken}
-        onAuthTokenChange={setAuthToken}
         onConfigSaved={(nextConfig) => setConfig(nextConfig)}
         onClose={() => setAdminOpen(false)}
       />
